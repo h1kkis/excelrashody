@@ -1,5 +1,6 @@
 import logging
 import os
+import re
 from datetime import date, time
 from zoneinfo import ZoneInfo
 
@@ -66,6 +67,10 @@ MENU_BUTTONS = {
     BTN_SYNC,
     BTN_RESET,
 }
+
+QUICK_EXPENSE_PATTERN = re.compile(
+    r"^(?:(?P<category>.+?)\s+(?P<amount>\d+)|(?P<amount_alt>\d+)\s+(?P<category_alt>.+))$"
+)
 
 
 def get_allowed_user_ids():
@@ -191,6 +196,17 @@ def format_budgets_message(year, month):
     return "\n".join(lines)
 
 
+def parse_quick_expense(text):
+    match = QUICK_EXPENSE_PATTERN.match(text.strip())
+    if not match:
+        return None
+
+    if match.group("amount"):
+        return match.group("category").strip(), int(match.group("amount"))
+
+    return match.group("category_alt").strip(), int(match.group("amount_alt"))
+
+
 def budget_warning(category):
     status = get_budget_status(category)
     if status is None:
@@ -205,6 +221,43 @@ def budget_warning(category):
 
     remaining = status["remaining"]
     return f"\n\n💰 По «{category}» осталось {remaining:,} ₽".replace(",", " ")
+
+
+async def save_expense_message(update, category, amount):
+    try:
+        expense = save_expense(category, amount)
+    except ExcelLockedError:
+        await update.message.reply_text(
+            "Файл Excel открыт на компьютере — запись заблокирована.\n\n"
+            f"Расход «{category} — {amount}» сохранён в очередь.\n"
+            "Закройте Excel и нажмите «🔄 Sync»",
+            reply_markup=main_keyboard(),
+        )
+        return
+
+    message = (
+        "Расход сохранён:\n"
+        f"Дата: {expense['date'].strftime('%d.%m.%Y')}\n"
+        f"Категория: {expense['category']}\n"
+        f"Сумма: {expense['amount']}"
+        + budget_warning(expense["category"])
+    )
+    if pending_count():
+        message += f"\n\nВ очереди ещё {pending_count()} расход(ов). Нажмите «🔄 Sync»"
+
+    await update.message.reply_text(message, reply_markup=main_keyboard())
+
+
+async def quick_add_expense(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    parsed = parse_quick_expense(update.message.text)
+    if parsed is None:
+        return
+
+    category, amount = parsed
+    if amount <= 0 or not category:
+        return
+
+    await save_expense_message(update, category, amount)
 
 
 async def deny_access(update: Update):
@@ -454,6 +507,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/sync — записать отложенные расходы\n"
         "/reset — удалить все расходы\n"
         "/cancel — отменить ввод\n\n"
+        "Быстрый ввод: отправьте «еда 500» или «500 еда».\n\n"
         "Важно: закройте файл Excel на компьютере перед добавлением расходов.",
         reply_markup=main_keyboard(),
     )
@@ -522,30 +576,7 @@ async def receive_amount(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return AMOUNT
 
     category = context.user_data["category"]
-
-    try:
-        expense = save_expense(category, amount)
-    except ExcelLockedError:
-        await update.message.reply_text(
-            "Файл Excel открыт на компьютере — запись заблокирована.\n\n"
-            f"Расход «{category} — {amount}» сохранён в очередь.\n"
-            "Закройте Excel и нажмите «🔄 Sync»",
-            reply_markup=main_keyboard(),
-        )
-        context.user_data.clear()
-        return ConversationHandler.END
-
-    message = (
-        "Расход сохранён:\n"
-        f"Дата: {expense['date'].strftime('%d.%m.%Y')}\n"
-        f"Категория: {expense['category']}\n"
-        f"Сумма: {expense['amount']}"
-        + budget_warning(expense["category"])
-    )
-    if pending_count():
-        message += f"\n\nВ очереди ещё {pending_count()} расход(ов). Нажмите «🔄 Sync»"
-
-    await update.message.reply_text(message, reply_markup=main_keyboard())
+    await save_expense_message(update, category, amount)
     context.user_data.clear()
     return ConversationHandler.END
 
@@ -663,6 +694,12 @@ def main():
     )
     app.add_handler(add_conversation)
     app.add_handler(export_conversation)
+    app.add_handler(
+        MessageHandler(
+            filters.TEXT & ~filters.COMMAND & filters.Regex(QUICK_EXPENSE_PATTERN),
+            quick_add_expense,
+        )
+    )
     app.add_error_handler(error_handler)
 
     if is_reminder_enabled() and app.job_queue is not None:

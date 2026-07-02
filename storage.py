@@ -7,14 +7,15 @@ import re
 import tempfile
 
 from openpyxl import Workbook, load_workbook
-from openpyxl.styles import Border, Side
+from openpyxl.styles import Border, Font, Side
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
 EXCEL_FILE = os.path.join(BASE_DIR, os.getenv("EXCEL_FILE", "Расходы.xlsx"))
 PENDING_FILE = os.path.join(BASE_DIR, "pending_expenses.json")
 BUDGETS_FILE = os.path.join(BASE_DIR, "budgets.json")
 EXPORTS_DIR = os.path.join(BASE_DIR, "exports")
-START_ROW = 1
+HEADER_LABELS = ("Дата", "Категория", "Сумма")
+HEADER_ROW = 1
 
 THIN_BORDER = Border(
     left=Side(style="thin"),
@@ -62,6 +63,12 @@ def format_month(year, month):
     return f"{month:02d}.{year}"
 
 
+def get_data_start_row(sheet):
+    if sheet.cell(row=HEADER_ROW, column=1).value == HEADER_LABELS[0]:
+        return HEADER_ROW + 1
+    return HEADER_ROW
+
+
 def row_is_empty(sheet, row):
     return all(sheet.cell(row=row, column=col).value is None for col in range(1, 4))
 
@@ -72,7 +79,7 @@ def clear_row(sheet, row):
 
 
 def find_first_empty_row(sheet):
-    row = START_ROW
+    row = get_data_start_row(sheet)
     while not row_is_empty(sheet, row):
         row += 1
     return row
@@ -80,7 +87,7 @@ def find_first_empty_row(sheet):
 
 def find_last_filled_row(sheet):
     last_row = None
-    row = START_ROW
+    row = get_data_start_row(sheet)
     while row <= sheet.max_row:
         if not row_is_empty(sheet, row):
             last_row = row
@@ -94,6 +101,14 @@ def setup_sheet(sheet):
     sheet.column_dimensions["C"].width = 10
 
 
+def write_headers(sheet):
+    for col, label in enumerate(HEADER_LABELS, start=1):
+        cell = sheet.cell(row=HEADER_ROW, column=col)
+        cell.value = label
+        cell.font = Font(bold=True)
+        apply_border(cell)
+
+
 def clear_all_data(sheet):
     for row in range(1, sheet.max_row + 1):
         for col in range(1, sheet.max_column + 1):
@@ -104,10 +119,12 @@ def get_workbook():
     if os.path.exists(EXCEL_FILE):
         workbook = load_workbook(EXCEL_FILE)
         sheet = workbook.active
+        setup_sheet(sheet)
     else:
         workbook = Workbook()
         sheet = workbook.active
         setup_sheet(sheet)
+        write_headers(sheet)
     return workbook, sheet
 
 
@@ -192,7 +209,7 @@ def read_all_expenses(include_pending=True):
 
     if os.path.exists(EXCEL_FILE):
         workbook, sheet = get_workbook()
-        row = START_ROW
+        row = get_data_start_row(sheet)
         while row <= sheet.max_row:
             if not row_is_empty(sheet, row):
                 expense = read_row_as_expense(sheet, row)
@@ -284,6 +301,7 @@ def reset_excel_file():
     workbook, sheet = get_workbook()
     clear_all_data(sheet)
     setup_sheet(sheet)
+    write_headers(sheet)
     save_workbook_safe(workbook, EXCEL_FILE)
     save_pending([])
 
@@ -364,6 +382,7 @@ def export_month(year, month):
     workbook = Workbook()
     sheet = workbook.active
     setup_sheet(sheet)
+    write_headers(sheet)
 
     for expense in expenses:
         write_expense_to_sheet(sheet, expense)
