@@ -31,6 +31,46 @@ class StorageTests(unittest.TestCase):
         status = storage.get_budget_status("Еда")
         self.assertEqual(status["remaining"], 200)
 
+    def test_monthly_sheets(self):
+        from datetime import date
+        from openpyxl import load_workbook
+
+        storage.save_expense("Еда", 500, expense_date=date(2026, 6, 15))
+        storage.save_expense("Дом", 1000, expense_date=date(2026, 7, 2))
+
+        workbook = load_workbook(os.environ["EXCEL_FILE"])
+        self.assertEqual(workbook.sheetnames, ["06.2026", "07.2026"])
+
+        june_stats = storage.get_month_stats(2026, 6)
+        july_stats = storage.get_month_stats(2026, 7)
+        self.assertEqual(june_stats["total"], 500)
+        self.assertEqual(july_stats["total"], 1000)
+
+    def test_legacy_workbook_migration(self):
+        from datetime import date
+        from openpyxl import Workbook, load_workbook
+
+        legacy_path = os.path.join(self.tmpdir, "legacy.xlsx")
+        workbook = Workbook()
+        sheet = workbook.active
+        storage.setup_sheet(sheet)
+        storage.write_headers(sheet)
+        storage.write_expense_to_sheet(
+            sheet,
+            {"date": date(2026, 5, 10), "category": "Еда", "amount": 300},
+            row=2,
+        )
+        workbook.save(legacy_path)
+
+        os.environ["EXCEL_FILE"] = legacy_path
+        importlib.reload(storage)
+
+        stats = storage.get_month_stats(2026, 5)
+        self.assertEqual(stats["total"], 300)
+
+        migrated = load_workbook(legacy_path)
+        self.assertIn("05.2026", migrated.sheetnames)
+
     def test_quick_parse_pattern(self):
         from bot import parse_quick_expense
 

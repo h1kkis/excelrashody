@@ -25,6 +25,7 @@ THIN_BORDER = Border(
 )
 
 MONTH_PATTERN = re.compile(r"^(\d{1,2})[.\-/](\d{4})$")
+MONTH_SHEET_PATTERN = re.compile(r"^(\d{1,2})\.(\d{4})$")
 
 
 class ExcelLockedError(PermissionError):
@@ -63,6 +64,32 @@ def format_month(year, month):
     return f"{month:02d}.{year}"
 
 
+def sheet_name(year, month):
+    return format_month(year, month)
+
+
+def parse_sheet_name(name):
+    match = MONTH_SHEET_PATTERN.match(name)
+    if not match:
+        return None
+
+    month = int(match.group(1))
+    year = int(match.group(2))
+    if month < 1 or month > 12:
+        return None
+    return year, month
+
+
+def sorted_month_sheet_names(workbook):
+    sheets = []
+    for name in workbook.sheetnames:
+        parsed = parse_sheet_name(name)
+        if parsed:
+            sheets.append((parsed, name))
+    sheets.sort(key=lambda item: item[0])
+    return [name for _, name in sheets]
+
+
 def get_data_start_row(sheet):
     if sheet.cell(row=HEADER_ROW, column=1).value == HEADER_LABELS[0]:
         return HEADER_ROW + 1
@@ -85,16 +112,6 @@ def find_first_empty_row(sheet):
     return row
 
 
-def find_last_filled_row(sheet):
-    last_row = None
-    row = get_data_start_row(sheet)
-    while row <= sheet.max_row:
-        if not row_is_empty(sheet, row):
-            last_row = row
-        row += 1
-    return last_row
-
-
 def setup_sheet(sheet):
     sheet.column_dimensions["A"].width = 14
     sheet.column_dimensions["B"].width = 20
@@ -109,23 +126,85 @@ def write_headers(sheet):
         apply_border(cell)
 
 
-def clear_all_data(sheet):
-    for row in range(1, sheet.max_row + 1):
-        for col in range(1, sheet.max_column + 1):
-            sheet.cell(row=row, column=col).value = None
-
-
-def get_workbook():
-    if os.path.exists(EXCEL_FILE):
-        workbook = load_workbook(EXCEL_FILE)
-        sheet = workbook.active
+def ensure_month_sheet(workbook, year, month):
+    name = sheet_name(year, month)
+    if name in workbook.sheetnames:
+        sheet = workbook[name]
         setup_sheet(sheet)
+        if sheet.cell(row=HEADER_ROW, column=1).value != HEADER_LABELS[0]:
+            write_headers(sheet)
+        return sheet
+
+    sheet = workbook.create_sheet(name)
+    setup_sheet(sheet)
+    write_headers(sheet)
+    return sheet
+
+
+def create_empty_workbook():
+    workbook = Workbook()
+    today = date.today()
+    sheet = workbook.active
+    sheet.title = sheet_name(today.year, today.month)
+    setup_sheet(sheet)
+    write_headers(sheet)
+    return workbook
+
+
+def read_expenses_from_sheet(sheet):
+    expenses = []
+    row = get_data_start_row(sheet)
+    while row <= sheet.max_row:
+        if not row_is_empty(sheet, row):
+            expense = read_row_as_expense(sheet, row)
+            if expense and expense["category"]:
+                expenses.append(expense)
+        row += 1
+    return expenses
+
+
+def migrate_legacy_workbook(workbook):
+    if sorted_month_sheet_names(workbook):
+        for name in sorted_month_sheet_names(workbook):
+            ensure_month_sheet(workbook, *parse_sheet_name(name))
+        return False
+
+    all_expenses = []
+    legacy_sheet_names = list(workbook.sheetnames)
+    for name in legacy_sheet_names:
+        all_expenses.extend(read_expenses_from_sheet(workbook[name]))
+
+    for name in legacy_sheet_names:
+        if name in workbook.sheetnames:
+            workbook.remove(workbook[name])
+
+    if all_expenses:
+        for expense in all_expenses:
+            month_sheet = ensure_month_sheet(
+                workbook,
+                expense["date"].year,
+                expense["date"].month,
+            )
+            write_expense_to_sheet(month_sheet, expense)
     else:
-        workbook = Workbook()
-        sheet = workbook.active
-        setup_sheet(sheet)
-        write_headers(sheet)
-    return workbook, sheet
+        today = date.today()
+        ensure_month_sheet(workbook, today.year, today.month)
+
+    return bool(all_expenses)
+
+
+def load_workbook_file():
+    if not os.path.exists(EXCEL_FILE):
+        return create_empty_workbook(), False
+
+    workbook = load_workbook(EXCEL_FILE)
+    migrated = migrate_legacy_workbook(workbook)
+    if migrated:
+        try:
+            save_workbook_safe(workbook, EXCEL_FILE)
+        except ExcelLockedError:
+            pass
+    return workbook, migrated
 
 
 def save_workbook_safe(workbook, path):
@@ -143,6 +222,21 @@ def save_workbook_safe(workbook, path):
         raise ExcelLockedError(
             f"Не удалось сохранить файл. Закройте «{os.path.basename(path)}» в Excel."
         )
+
+
+def reorder_month_sheets(workbook):
+    ordered_names = sorted_month_sheet_names(workbook)
+    if not ordered_names:
+        return
+
+    ordered_sheets = [workbook[name] for name in ordered_names]
+    other_sheets = [sheet for sheet in workbook.worksheets if sheet.title not in ordered_names]
+    workbook._sheets = ordered_sheets + other_sheets
+
+
+def persist_workbook(workbook, migrated=False):
+    reorder_month_sheets(workbook)
+    save_workbook_safe(workbook, EXCEL_FILE)
 
 
 def load_pending():
@@ -208,14 +302,9 @@ def read_all_expenses(include_pending=True):
     expenses = []
 
     if os.path.exists(EXCEL_FILE):
-        workbook, sheet = get_workbook()
-        row = get_data_start_row(sheet)
-        while row <= sheet.max_row:
-            if not row_is_empty(sheet, row):
-                expense = read_row_as_expense(sheet, row)
-                if expense and expense["category"]:
-                    expenses.append(expense)
-            row += 1
+        workbook, _ = load_workbook_file()
+        for name in sorted_month_sheet_names(workbook):
+            expenses.extend(read_expenses_from_sheet(workbook[name]))
 
     if include_pending:
         for item in load_pending():
@@ -244,16 +333,21 @@ def write_expense_to_sheet(sheet, expense, row=None):
     apply_border(amount_cell)
 
 
+def write_expense_to_workbook(workbook, expense):
+    sheet = ensure_month_sheet(workbook, expense["date"].year, expense["date"].month)
+    write_expense_to_sheet(sheet, expense)
+
+
 def flush_pending():
     pending = load_pending()
     if not pending:
         return 0
 
-    workbook, sheet = get_workbook()
+    workbook, migrated = load_workbook_file()
     for item in pending:
-        write_expense_to_sheet(sheet, dict_to_expense(item))
+        write_expense_to_workbook(workbook, dict_to_expense(item))
 
-    save_workbook_safe(workbook, EXCEL_FILE)
+    persist_workbook(workbook, migrated=migrated)
     save_pending([])
     return len(pending)
 
@@ -267,9 +361,9 @@ def save_expense(category, amount, expense_date=None):
 
     try:
         flush_pending()
-        workbook, sheet = get_workbook()
-        write_expense_to_sheet(sheet, dict_to_expense(expense))
-        save_workbook_safe(workbook, EXCEL_FILE)
+        workbook, migrated = load_workbook_file()
+        write_expense_to_workbook(workbook, dict_to_expense(expense))
+        persist_workbook(workbook, migrated=migrated)
     except ExcelLockedError:
         pending = load_pending()
         pending.append(expense)
@@ -286,23 +380,32 @@ def delete_last_expense():
         save_pending(pending)
         return dict_to_expense(removed)
 
-    workbook, sheet = get_workbook()
-    last_row = find_last_filled_row(sheet)
-    if last_row is None:
+    workbook, migrated = load_workbook_file()
+    last_location = None
+    last_expense = None
+
+    for name in sorted_month_sheet_names(workbook):
+        sheet = workbook[name]
+        row = get_data_start_row(sheet)
+        while row <= sheet.max_row:
+            if not row_is_empty(sheet, row):
+                expense = read_row_as_expense(sheet, row)
+                if expense and expense["category"]:
+                    last_location = (sheet, row)
+                    last_expense = expense
+            row += 1
+
+    if last_location is None:
         return None
 
-    expense = read_row_as_expense(sheet, last_row)
-    clear_row(sheet, last_row)
-    save_workbook_safe(workbook, EXCEL_FILE)
-    return expense
+    clear_row(*last_location)
+    persist_workbook(workbook, migrated=migrated)
+    return last_expense
 
 
 def reset_excel_file():
-    workbook, sheet = get_workbook()
-    clear_all_data(sheet)
-    setup_sheet(sheet)
-    write_headers(sheet)
-    save_workbook_safe(workbook, EXCEL_FILE)
+    workbook = create_empty_workbook()
+    persist_workbook(workbook, migrated=True)
     save_pending([])
 
 
@@ -381,6 +484,7 @@ def export_month(year, month):
 
     workbook = Workbook()
     sheet = workbook.active
+    sheet.title = sheet_name(year, month)
     setup_sheet(sheet)
     write_headers(sheet)
 

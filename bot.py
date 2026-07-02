@@ -508,6 +508,7 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "/reset — удалить все расходы\n"
         "/cancel — отменить ввод\n\n"
         "Быстрый ввод: отправьте «еда 500» или «500 еда».\n\n"
+        "В Excel каждый месяц — отдельный лист (07.2026, 08.2026...).\n\n"
         "Важно: закройте файл Excel на компьютере перед добавлением расходов.",
         reply_markup=main_keyboard(),
     )
