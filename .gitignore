@@ -1,0 +1,9 @@
+.env
+__pycache__/
+*.py[cod]
+*.xlsx
+exports/
+pending_expenses.json
+budgets.json
+.venv/
+venv/
